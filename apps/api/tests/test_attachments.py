@@ -5,6 +5,7 @@ Covers: auth requirement, MIME validation, size limit.
 import io
 import time
 import pytest
+from fastapi import HTTPException
 from starlette.requests import Request
 from httpx import ASGITransport, AsyncClient
 from unittest.mock import patch, MagicMock
@@ -135,16 +136,15 @@ async def test_upload_size_limit():
 
 
 @pytest.mark.anyio
-async def test_download_streams_private_minio_object_with_header_token(monkeypatch):
+@pytest.mark.parametrize("enabled", [True, False])
+async def test_download_streams_private_minio_object_with_header_token(monkeypatch, enabled):
     token = make_user_token()
 
-    class _Result:
-        def scalar_one_or_none(self):
-            return None
-
     class _Db:
-        async def execute(self, _stmt):
-            return _Result()
+        async def execute(self, statement):
+            account = Account(id="test-account-id", jid="user@test.com", is_enabled=enabled)
+            value = account if statement.column_descriptions[0]["entity"] is Account else None
+            return MagicMock(scalar_one_or_none=lambda: value)
 
     class _Object:
         def stream(self, _size):
@@ -161,6 +161,12 @@ async def test_download_streams_private_minio_object_with_header_token(monkeypat
 
     monkeypatch.setattr(attachments_router, "_user_can_access_object", _allowed)
     monkeypatch.setattr(attachments_router.minio_client, "get_object", lambda *_args: _Object())
+
+    if not enabled:
+        with pytest.raises(HTTPException) as error:
+            await attachments_router.download_file("uploads/a.txt", make_request("/", token), _Db())
+        assert error.value.status_code == 403
+        return
 
     response = await attachments_router.download_file(
         "uploads/a.txt",

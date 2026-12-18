@@ -8,7 +8,7 @@ import logging
 from app.core.database import get_db
 from app.core.config import settings
 from app.models import Account, Attachment, AttachmentGrant, Conversation, Message
-from app.utils.security import get_current_user, decode_token
+from app.utils.security import get_current_user, decode_token, validate_user_account
 from minio import Minio
 from minio.error import S3Error
 from urllib.parse import quote
@@ -447,7 +447,7 @@ async def get_presigned_url(
         raise HTTPException(status_code=404, detail=str(e))
 
 
-def _actor_from_download_request(request: Request) -> dict[str, str]:
+async def _actor_from_download_request(request: Request, db: AsyncSession) -> dict[str, str]:
     auth_header = request.headers.get("Authorization", "")
     if not auth_header.startswith("Bearer "):
         raise HTTPException(status_code=401, detail="Not authenticated")
@@ -455,12 +455,11 @@ def _actor_from_download_request(request: Request) -> dict[str, str]:
 
     payload = decode_token(token)
     role = payload.get("role")
-    account_id = payload.get("account_id")
-    if role not in ("admin", "user"):
-        raise HTTPException(status_code=403, detail="Invalid token role")
-    if role == "user" and not account_id:
-        raise HTTPException(status_code=403, detail="Invalid user token payload")
-    return {"role": role, "account_id": account_id, "sub": payload.get("sub", "")}
+    if role == "user":
+        return await validate_user_account(payload, db)
+    if role == "admin":
+        return {"role": "admin", "sub": payload["sub"]}
+    raise HTTPException(status_code=403, detail="Invalid token role")
 
 
 def _content_disposition_attachment(file_name: str) -> str:
@@ -487,7 +486,7 @@ async def download_file(
     request: Request,
     db: AsyncSession = Depends(get_db),
 ):
-    actor = _actor_from_download_request(request)
+    actor = await _actor_from_download_request(request, db)
     if not await _user_can_access_object(db, object_key, actor):
         raise HTTPException(status_code=404, detail="Not found")
 

@@ -2,7 +2,10 @@
 import os
 import pytest
 from httpx import ASGITransport, AsyncClient
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
+from fastapi import HTTPException
+from app.api.routers import sso
+from app.models import Account
 
 from app.main import app
 
@@ -90,3 +93,28 @@ async def test_sso_providers_labels():
     data = resp.json()
     assert "oidc_label" in data
     assert "ldap_label" in data
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("already_bound", [True, False])
+async def test_sso_requires_binding_to_existing_account(monkeypatch, already_bound):
+    account = Account(id="existing", jid="alice@example.com", is_enabled=True)
+    db = AsyncMock()
+    db.scalar.side_effect = [account] if already_bound else [None, account]
+    audit = AsyncMock()
+    monkeypatch.setattr(sso, "write_audit", audit)
+
+    if already_bound:
+        assert await sso._ensure_account(
+            db, account.jid, "Alice", True, provider="oidc", provider_sub="subject"
+        ) is account
+        audit.assert_not_awaited()
+    else:
+        with pytest.raises(HTTPException) as error:
+            await sso._ensure_account(
+                db, account.jid, "Alice", True, provider="oidc", provider_sub="subject"
+            )
+        assert error.value.status_code == 409
+        audit.assert_awaited_once()
+
+    db.add.assert_not_called()
+    db.commit.assert_not_awaited()

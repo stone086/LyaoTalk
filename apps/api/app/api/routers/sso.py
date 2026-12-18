@@ -119,81 +119,34 @@ async def _ensure_account(
     jid: str,
     display_name: str,
     auto_provision: bool,
-    provider: str = "",
-    provider_sub: str = "",
+    *,
+    provider: str,
+    provider_sub: str,
     provider_email: str = "",
 ) -> Account:
-    """Look up or auto-create an Account with its AccountPreference and SsoIdentity.
+    """Resolve an explicit SSO binding or provision a new account."""
+    if not provider or not provider_sub:
+        raise HTTPException(403, "Missing SSO identity")
 
-    Lookup precedence:
-    1. By SsoIdentity (provider, provider_sub) — survives display-name changes
-    2. By Account.jid — for backward compatibility / when no SSO identity yet
-    3. Auto-provision if enabled
-    """
-    account = None
-
-    # 1. Look up by SsoIdentity (most stable identifier)
-    if provider and provider_sub:
-        ident_result = await db.execute(
-            select(SsoIdentity).where(
-                SsoIdentity.provider == provider,
-                SsoIdentity.provider_sub == provider_sub,
+    account = await db.scalar(
+        select(Account)
+        .join(SsoIdentity, SsoIdentity.account_id == Account.id)
+        .where(SsoIdentity.provider == provider, SsoIdentity.provider_sub == provider_sub)
+    )
+    if account is None:
+        existing = await db.scalar(select(Account).where(Account.jid == jid))
+        if existing is not None:
+            await write_audit(
+                db,
+                actor=f"sso:{provider}",
+                action="sso_identity_conflict",
+                target_type="account",
+                target_id=existing.id,
+                detail={"jid": jid, "provider": provider},
             )
-        )
-        identity = ident_result.scalar_one_or_none()
-        if identity:
-            acc_result = await db.execute(select(Account).where(Account.id == identity.account_id))
-            account = acc_result.scalar_one_or_none()
-
-    # 2. Fall back to JID lookup (for accounts created before SSO migration)
-    if not account:
-        result = await db.execute(select(Account).where(Account.jid == jid))
-        account = result.scalar_one_or_none()
-        # If found by JID but no SsoIdentity yet, link them.
-        #
-        # A JID match is only a fallback for accounts created before SSO. If
-        # the account is already bound to a *different* identity, the JID is a
-        # collision (e.g. LDAP "zhang.san" vs "Zhang San"), not a legacy row -
-        # refuse instead of handing the account over.
-        if account and provider and provider_sub:
-            linked = (await db.execute(
-                select(SsoIdentity).where(SsoIdentity.account_id == account.id)
-            )).scalars().all()
-            same = any(
-                i.provider == provider and i.provider_sub == provider_sub
-                for i in linked
-            )
-            if linked and not same:
-                logger.warning(
-                    "sso_identity_conflict jid=%s provider=%s",
-                    jid, provider,
-                )
-                await write_audit(
-                    db,
-                    actor=f"sso:{provider}",
-                    action="sso_identity_conflict",
-                    target_type="account",
-                    target_id=account.id,
-                    detail={"jid": jid, "provider": provider},
-                )
-                raise HTTPException(
-                    status_code=409,
-                    detail="This account is already linked to a different identity",
-                )
-            if not same:
-                db.add(SsoIdentity(
-                    id=gen_uuid(),
-                    account_id=account.id,
-                    provider=provider,
-                    provider_sub=provider_sub,
-                    provider_email=provider_email or None,
-                ))
-                await db.commit()
-
-    # 3. Auto-provision
-    if not account:
+            raise HTTPException(409, "Existing account requires an explicit SSO binding")
         if not auto_provision:
-            raise HTTPException(403, f"Account {jid} not provisioned. Ask admin to create it.")
+            raise HTTPException(403, "SSO account has not been provisioned")
         domain = jid.split("@", 1)[1] if "@" in jid else settings.XMPP_DOMAIN
         account = Account(
             id=gen_uuid(),
@@ -204,14 +157,13 @@ async def _ensure_account(
         )
         db.add(account)
         db.add(AccountPreference(account_id=account.id))
-        if provider and provider_sub:
-            db.add(SsoIdentity(
-                id=gen_uuid(),
-                account_id=account.id,
-                provider=provider,
-                provider_sub=provider_sub,
-                provider_email=provider_email or None,
-            ))
+        db.add(SsoIdentity(
+            id=gen_uuid(),
+            account_id=account.id,
+            provider=provider,
+            provider_sub=provider_sub,
+            provider_email=provider_email or None,
+        ))
         await db.commit()
 
     if not account.is_enabled:
@@ -484,6 +436,7 @@ async def oidc_callback(
         provider="oidc", provider_sub=sub, provider_email=email,
     )
 
+    jid = account.jid
     # Issue internal user token
     user_token = create_access_token(jid, role="user", account_id=account.id)
 
@@ -579,5 +532,5 @@ async def ldap_login(
         provider="ldap", provider_sub=bind_dn,
     )
 
-    token = create_access_token(jid, role="user", account_id=account.id)
-    return {"access_token": token, "jid": jid}
+    token = create_access_token(account.jid, role="user", account_id=account.id)
+    return {"access_token": token, "jid": account.jid}

@@ -327,7 +327,10 @@ async def get_current_user(
 ) -> dict[str, str]:
     if not credentials:
         raise HTTPException(status_code=401, detail="Not authenticated")
-    payload = decode_token(credentials.credentials)
+    return await validate_user_account(decode_token(credentials.credentials), db)
+
+
+async def validate_user_account(payload: dict, db: AsyncSession) -> dict[str, str]:
     if payload.get("role") != "user":
         raise HTTPException(status_code=403, detail="User token required")
     account_id = payload.get("account_id")
