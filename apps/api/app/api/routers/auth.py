@@ -5,15 +5,16 @@ from app.core.config import settings
 from app.core.rate_limit import limiter
 from app.core.observability import metrics_registry
 from app.core.database import get_db
-from app.models import Account, AccountPreference
+from app.models import Account, AccountPreference, RegistrationInvite
 from app.services.audit import write_audit, get_client_ip
 from app.services.prosody_revision import get_credential_revision
-from sqlalchemy import select
+from sqlalchemy import delete, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 import asyncio
 import base64
 import json
+from hashlib import sha256
 import socket
 import ssl
 import logging
@@ -24,7 +25,7 @@ import secrets
 import subprocess
 import uuid
 from types import SimpleNamespace
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 # Password hash verification — argon2 preferred, bcrypt fallback.
 # CryptContext picks the right algorithm by inspecting the hash prefix.
@@ -95,6 +96,9 @@ class RegisterRequest(BaseModel):
     password: str = Field(..., min_length=6, max_length=256)
 
 
+    invite_code: str | None = Field(default=None, max_length=128)
+
+
 class UserTokenRequest(BaseModel):
     jid: str = Field(..., min_length=3, max_length=130)
     password: str = Field(..., min_length=1, max_length=256)
@@ -153,6 +157,7 @@ async def auth_config():
         "xmpp_domain": settings.XMPP_DOMAIN,
         "public_domain": settings.PUBLIC_DOMAIN,
         "registration_enabled": settings.XMPP_REGISTRATION_ENABLED,
+        "registration_invite_only": settings.XMPP_REGISTRATION_INVITE_ONLY,
     }
 
 
@@ -301,13 +306,45 @@ def _verify_xmpp_sasl_plain(username: str, domain: str, password: str) -> bool:
         return b"<success" in resp
 
 
+@router.get("/invites/permission")
+async def registration_invite_permission(user: dict = Depends(get_current_user)):
+    return {"allowed": (
+        settings.XMPP_REGISTRATION_ENABLED
+        and settings.XMPP_REGISTRATION_INVITE_ONLY
+        and user["sub"] in settings.XMPP_INVITER_JIDS
+    )}
+
+
+@router.post("/invites", status_code=201)
+@limiter.limit("5/minute")
+async def create_registration_invite(
+    request: Request,
+    user: dict = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    if not settings.XMPP_REGISTRATION_ENABLED or not settings.XMPP_REGISTRATION_INVITE_ONLY:
+        raise HTTPException(status_code=403, detail="Invitations are disabled")
+    if user["sub"] not in settings.XMPP_INVITER_JIDS:
+        raise HTTPException(status_code=403, detail="Membership required to invite")
+    code = secrets.token_urlsafe(32)
+    expires_at = datetime.now(UTC) + timedelta(days=1)
+    await db.execute(delete(RegistrationInvite).where(RegistrationInvite.expires_at <= datetime.now(UTC)))
+    db.add(RegistrationInvite(
+        digest=sha256(code.encode()).hexdigest(), issuer_id=user["account_id"], expires_at=expires_at
+    ))
+    await db.commit()
+    return {"invite_code": code, "expires_at": expires_at}
+
+
 @router.post(
     "/register",
     summary="Register XMPP account",
     description="Create a new Prosody account when registration is enabled.",
 )
 @limiter.limit("10/minute")
-async def register_xmpp_account(request: Request, data: RegisterRequest):
+async def register_xmpp_account(
+    request: Request, data: RegisterRequest, db: AsyncSession = Depends(get_db)
+):
     if not settings.XMPP_REGISTRATION_ENABLED:
         raise HTTPException(status_code=403, detail="Registration is disabled")
     if len(data.password or "") < 6:
@@ -319,6 +356,26 @@ async def register_xmpp_account(request: Request, data: RegisterRequest):
         raise HTTPException(status_code=400, detail="Password contains invalid characters")
 
     username, domain = parse_jid(data.jid, request)
+    if settings.XMPP_REGISTRATION_INVITE_ONLY:
+        if not data.invite_code:
+            raise HTTPException(status_code=403, detail="An invitation is required")
+        eligible_issuers = select(Account.id).where(
+            Account.is_enabled.is_(True), Account.jid.in_(settings.XMPP_INVITER_JIDS),
+            Account.domain == domain,
+        )
+        consumed = await db.execute(
+            delete(RegistrationInvite)
+            .where(
+                RegistrationInvite.digest == sha256(data.invite_code.encode()).hexdigest(),
+                RegistrationInvite.expires_at > datetime.now(UTC),
+                RegistrationInvite.issuer_id.in_(eligible_issuers),
+            )
+            .returning(RegistrationInvite.digest)
+        )
+        if consumed.scalar_one_or_none() is None:
+            raise HTTPException(status_code=403, detail="Invalid or expired invitation")
+        # Consume before invoking Prosody. An ambiguous timeout must not permit replay.
+        await db.commit()
     try:
         result = await asyncio.to_thread(
             _register_with_prosody, username, domain, data.password

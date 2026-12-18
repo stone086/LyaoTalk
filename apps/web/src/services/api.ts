@@ -546,8 +546,13 @@ export const authApi = {
       xmpp_domain: string;
       public_domain: string;
       registration_enabled: boolean;
+      registration_invite_only: boolean;
     }),
-  register: (data: { jid: string; password: string }) =>
+  invitePermission: (accountId: string) =>
+    api.get<{ allowed: boolean }>("/auth/invites/permission", { headers: { "X-LyaoTalk-Account-Id": accountId } }).then((r) => r.data),
+  createInvite: (accountId: string) =>
+    api.post<{ invite_code: string; expires_at: string }>("/auth/invites", {}, { headers: { "X-LyaoTalk-Account-Id": accountId } }).then((r) => r.data),
+  register: (data: { jid: string; password: string; invite_code?: string }) =>
     api.post("/auth/register", data).then((r) => r.data),
   getUserToken: (jid: string, password: string) =>
     api.post("/auth/user-token", { jid, password }).then((r) => r.data as {

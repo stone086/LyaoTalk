@@ -41,6 +41,9 @@ export default function LoginPage() {
   const [showPass, setShowPass] = useState(false);
   const [loading, setLoading] = useState(false);
   const [registering, setRegistering] = useState(false);
+  const [registrationEnabled, setRegistrationEnabled] = useState(false);
+  const [inviteOnly, setInviteOnly] = useState(false);
+  const [inviteCode, setInviteCode] = useState("");
   const [xmppDomain, setXmppDomain] = useState(envXmppDomain);
   const [rememberDevice, setRememberDevice] = useState(false);
   const [publicDomain, setPublicDomain] = useState(currentHost);
@@ -172,6 +175,8 @@ export default function LoginPage() {
   useEffect(() => {
     authApi.config()
       .then((config) => {
+        setRegistrationEnabled(config.registration_enabled);
+        setInviteOnly(config.registration_invite_only);
         if (config?.xmpp_domain) setXmppDomain(String(config.xmpp_domain).trim().toLowerCase());
         if (config?.public_domain) setPublicDomain(String(config.public_domain).trim().toLowerCase());
       })
@@ -284,7 +289,11 @@ export default function LoginPage() {
     setRegistering(true);
     try {
       const requestedJid = expandJid(form.jid);
-      const reg = await authApi.register({ jid: requestedJid, password: form.password });
+      const reg = await authApi.register({
+        jid: requestedJid,
+        password: form.password,
+        invite_code: inviteOnly ? inviteCode.trim() : undefined,
+      });
       const effectiveJid = reg?.jid ?? requestedJid;
       setForm((prev) => ({ ...prev, jid: effectiveJid.split("@")[0] }));
       toast.success(t("login.registerSuccess"));
@@ -352,19 +361,26 @@ export default function LoginPage() {
               <input type="checkbox" checked={rememberDevice} onChange={(e) => setRememberDevice(e.target.checked)} />
               {t("login.rememberDevice")}
             </label>
+            {registrationEnabled && inviteOnly && (
+              <label className="text-sm text-surface-100">
+                {t("login.inviteCode", { defaultValue: "Invitation code" })}
+                <input className="input-field w-full" value={inviteCode} maxLength={128}
+                  onChange={(event) => setInviteCode(event.target.value)} autoComplete="off" />
+              </label>
+            )}
             <div className="mt-2 grid grid-cols-2 gap-3 sm:mt-1">
               <button type="submit" disabled={loading || registering} className="btn-primary h-12 rounded-xl flex items-center justify-center gap-2 sm:h-11">
                 {loading ? (<><span className="w-4 h-4 border-2 border-default border-t-white rounded-full animate-spin" />{t("login.connecting")}</>) : (<><Wifi size={16} />{t("login.connect")}</>)}
               </button>
-              <button
+              {registrationEnabled && <button
                 type="button"
-                disabled={loading || registering}
+                disabled={loading || registering || (inviteOnly && !inviteCode.trim())}
                 onClick={handleRegister}
                 className="login-secondary h-12 rounded-xl text-surface-50 font-semibold flex items-center justify-center gap-2 disabled:opacity-60 disabled:cursor-not-allowed sm:h-11"
               >
                 <UserPlus size={16} />
                 {registering ? t("login.registering") : t("login.register")}
-              </button>
+              </button>}
             </div>
           </form>
         </div>

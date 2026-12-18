@@ -24,6 +24,13 @@ class Account(Base):
     conversations = relationship("Conversation", back_populates="account")
 
 
+class RegistrationInvite(Base):
+    __tablename__ = "registration_invites"
+    digest = Column(String(64), primary_key=True)
+    issuer_id = Column(String, ForeignKey("accounts.id", ondelete="CASCADE"), nullable=False)
+    expires_at = Column(DateTime(timezone=True), nullable=False)
+
+
 class AccountPreference(Base):
     __tablename__ = "account_preferences"
     id = Column(String, primary_key=True, default=gen_uuid)

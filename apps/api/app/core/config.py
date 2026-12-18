@@ -22,6 +22,8 @@ class Settings(BaseSettings):
     CORS_ORIGINS: List[str] = ["http://localhost:5173"]
     XMPP_DOMAIN: str = "localhost"
     XMPP_REGISTRATION_ENABLED: bool = True
+    XMPP_REGISTRATION_INVITE_ONLY: bool = False
+    XMPP_INVITER_JIDS: List[str] = []
     PUBLIC_DOMAIN: str = "localhost"
     FILES_PUBLIC_DOMAIN: str = ""
     FRONTEND_URL: str = ""

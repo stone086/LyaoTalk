@@ -823,6 +823,7 @@ export default function SettingsPage() {
             )}
           </div>
           {activeAccountId && <DeviceManager accountId={activeAccountId} />}
+          {activeAccountId && <RegistrationInvites key={activeAccountId} accountId={activeAccountId} />}
         </section>
 
         {/* Appearance */}
@@ -1049,6 +1050,50 @@ export default function SettingsPage() {
 
         <p className="text-xs text-surface-200/20 text-center">Lyao Talk · v{__APP_VERSION__}</p>
       </div>
+    </div>
+  );
+}
+
+
+function RegistrationInvites({ accountId }: { accountId: string }) {
+  const [allowed, setAllowed] = useState(false);
+  const [code, setCode] = useState("");
+  const [pending, setPending] = useState(false);
+  const [failed, setFailed] = useState(false);
+  const { t } = useLanguage();
+
+  useEffect(() => {
+    let active = true;
+    authApi.invitePermission(accountId)
+      .then(({ allowed }) => { if (active) setAllowed(allowed); })
+      .catch(() => {});
+    return () => { active = false; };
+  }, [accountId]);
+
+  if (!allowed) return null;
+
+  const createInvite = async () => {
+    setPending(true);
+    setFailed(false);
+    setCode("");
+    try {
+      setCode((await authApi.createInvite(accountId)).invite_code);
+    } catch {
+      setFailed(true);
+    } finally {
+      setPending(false);
+    }
+  };
+
+  return (
+    <div className="glass rounded-xl p-4 flex flex-col gap-3">
+      <button type="button" className="btn-primary text-sm" disabled={pending} onClick={createInvite}>
+        {t("settings.createRegistrationInvite", { defaultValue: "Create registration invitation" })}
+      </button>
+      {code && <input readOnly className="input-field text-sm" value={code}
+        aria-label={t("login.inviteCode", { defaultValue: "Invitation code" })}
+        onFocus={(event) => event.target.select()} />}
+      {failed && <p role="alert">{t("settings.createInviteFailed", { defaultValue: "Could not create an invitation." })}</p>}
     </div>
   );
 }
